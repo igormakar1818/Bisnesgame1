@@ -464,9 +464,26 @@ const AD_LEVELS = [
 ];
 const RIVAL_NAMES = ['Альфа-Трейд', 'Мега-Торг', 'Прайм Груп', 'ЕкоМаркет', 'Лідер', 'Вектор', 'Оптима', 'Сфера'];
 const REALTY_COST = 400000, HOLDING_COST = 300000, HOLDING_FEE = 5000;
+const FX_BASE = 40;
+const EXPORT_DAILY_LIMIT = 100;
+const STOCKS = [
+  { sym: 'AGRO', name: 'АгроХолдинг',    price: 120, vol: 0.018, beta: 1.0 },
+  { sym: 'TECH', name: 'ТехноСофт',      price: 300, vol: 0.030, beta: 1.4 },
+  { sym: 'ENRG', name: 'ЕнергоЮніон',    price: 80,  vol: 0.020, beta: 0.8 },
+  { sym: 'BANK', name: 'Нацбанк-Інвест', price: 60,  vol: 0.012, beta: 0.6 },
+  { sym: 'RETL', name: 'Ритейл Плюс',    price: 150, vol: 0.022, beta: 1.1 }
+];
+const EVENT_DEFS = {
+  boom:   { title: 'Економічне зростання',  days: 20, demand: 1.15, text: 'Попит +15%' },
+  viral:  { title: 'Вірусна популярність',  days: 7,  demand: 1.25, text: 'Попит +25%' },
+  strike: { title: 'Збої у постачанні',     days: 15, cost: 1.2,    text: 'Закупівлі дорожчі на 20%' },
+  panic:  { title: 'Паніка на біржі',       days: 10, market: -0.01, text: 'Акції падають' }
+};
+const INSTANT_EVENTS = ['audit', 'fire', 'inflation', 'fxshock'];
 const SAVE_VERSION = 2;
 const INITIAL_STATE = {
   version: SAVE_VERSION,
+  country: 'ua', unlocked: ['ua'], productId: 'basic', mkt: {}, demScale: 1, goalNote: {}, won: false,
   taxLossCarry: 0,
   businesses: [],
   baseMarketDemand: 120,
@@ -490,6 +507,12 @@ const INITIAL_STATE = {
   nextRealtyId: 1,
   equipment: [],
   nextEquipId: 1,
+  stocks: {},
+  portfolio: {},
+  fx: 40,
+  events: [],
+  pendingExport: { revenue: 0, cogs: 0 },
+  exportLog: { day: 0, qty: 0 },
   totals: { revenue: 0, tax: 0, net: 0, loanPaid: 0, interestPaid: 0 },
   day: 1,
   balance: 100000,
@@ -558,9 +581,11 @@ function migrateSave(s) {
       s.totals.net += h.net || 0;
     }
   }
+  ensureCountry(s);
   ensureBusinesses(s);
   ensureInventory(s);
   ensureMarket(s);
+  ensureWorld(s);
   s.version = SAVE_VERSION;
   return s;
 }
@@ -582,6 +607,9 @@ function loadGame() {
     saveGame();
   } catch (e) {
     console.error('Помилка завантаження збереження:', e);
+    // пошкоджене збереження: зберігаємо копію й запускаємо коректну нову гру
+    try { const raw = localStorage.getItem('be_save'); if (raw) localStorage.setItem('be_save_corrupt', raw); } catch (e2) {}
+    Object.assign(GameState, migrateSave(JSON.parse(JSON.stringify(INITIAL_STATE))));
   }
 }
 
@@ -620,7 +648,7 @@ function syncBusinesses(s) {
     cap += b.capacity; rent += b.rent; util += b.utilities; maint += b.maintenance; bonus += b.demandBonus;
   }
   s.capacity = cap; s.rent = rent; s.utilities = util; s.maintenance = maint;
-  s.baseDemand = Math.round(s.baseMarketDemand + bonus);
+  s.baseDemand = Math.round(s.baseMarketDemand + bonus * (s.demScale > 0 ? s.demScale : 1));
 }
 
 function bizUpgradeCost(b) {
@@ -690,7 +718,7 @@ function storageCapacity() {
   return 200 * GameState.businesses.length + 300 * GameState.warehouseLevel;
 }
 function incomingQty() { return GameState.orders.reduce((n, o) => n + o.qty, 0); }
-function supplierPrice(id) { return GameState.productCost * GameState.inflation * SUPPLIERS[id].mult * (GameState.holding ? 0.95 : 1); }
+function supplierPrice(id) { return GameState.productCost * GameState.inflation * SUPPLIERS[id].mult * (GameState.holding ? 0.95 : 1) * eventCostFx() * (id === 'import' ? GameState.fx / (FX_BASE * GameState.inflation) : 1); }
 function warehouseUpgradeCost() { return 60000 * (GameState.warehouseLevel + 1); }
 
 function placeOrder(supId, qty, auto) {
@@ -700,7 +728,7 @@ function placeOrder(supId, qty, auto) {
   const free = storageCapacity() - g.stock - incomingQty();
   const unit = supplierPrice(supId);
   if (auto) qty = Math.min(qty, free, Math.floor(g.balance * 0.5 / unit));
-  if (!Number.isFinite(qty) || qty < sup.minOrder) return { ok: false, reason: auto ? 'Авто-закупівля пропущена (мало місця або коштів).' : 'Мінімальне замовлення у цього постачальника — ' + sup.minOrder + ' од.' };
+  if (!Number.isFinite(qty) || qty < minOrderQty(supId)) return { ok: false, reason: auto ? 'Авто-закупівля пропущена (мало місця або коштів).' : 'Мінімальне замовлення у цього постачальника — ' + minOrderQty(supId) + ' од.' };
   if (qty > free) return { ok: false, reason: 'Недостатньо місця на складі (вільно ' + Math.max(0, free) + ' од.).' };
   const cost = qty * unit;
   if (g.balance < cost) return { ok: false, reason: 'Недостатньо коштів для закупівлі.' };
@@ -792,14 +820,14 @@ function autoRestock() {
 
 // --- Маркетинг, конкуренти, нерухомість, холдинг ---
 function maxBiz() { return GameState.holding ? MAX_BUSINESSES + 6 : MAX_BUSINESSES; }
-function taxRate() { return CONFIG.TAX_RATE - (GameState.holding ? 0.02 : 0); }
+function taxRate() { return C().tax - (GameState.holding ? 0.02 : 0); }
 function marketingFx() { return (1 + AD_LEVELS[GameState.adLevel].fx) * (1 + 0.06 * GameState.rdLevel); }
 function adCostDaily() { return AD_LEVELS[GameState.adLevel].cost * GameState.inflation; }
 function rdCost() { return 50000 * (GameState.rdLevel + 1); }
 
 function makeRival(s) {
-  const id = s.nextRivalId++;
-  return { id, name: RIVAL_NAMES[(id - 1) % RIVAL_NAMES.length] + (id > RIVAL_NAMES.length ? ' ' + id : ''), price: s.price * (0.92 + Math.random() * 0.16), strength: 0.8 + Math.random() * 0.4, aggr: Math.random() };
+  const id = s.nextRivalId++, c = C(s), nm = c.names;
+  return { id, name: nm[(id - 1) % nm.length] + (id > nm.length ? ' ' + id : ''), price: s.price * (0.92 + Math.random() * 0.16), strength: (0.8 + Math.random() * 0.4) * c.rs, aggr: Math.min(1, Math.random() + c.ag) };
 }
 function ensureMarket(s) {
   s.adLevel = Math.min(3, Math.max(0, Math.floor(s.adLevel) || 0));
@@ -835,8 +863,8 @@ function rivalsDaily() {
       Notifier.push('Конкурент «' + r.name + '» збанкрутував і залишив ринок.', 'success', true);
     }
   }
-  if (g.rivals.length < 6 && Math.random() < 1 / 45) {
-    const r = makeRival(g); r.strength = 0.8; g.rivals.push(r);
+  if (g.rivals.length < C().rivalMax && Math.random() < 1 / 45) {
+    const r = makeRival(g); r.strength = 0.8 * C().rs; g.rivals.push(r);
     Notifier.push('На ринок вийшов новий конкурент «' + r.name + '».', 'warning', true);
   }
   g.competitors = g.rivals.length;
@@ -893,6 +921,104 @@ function propertyDaily() {
   for (const r of g.realty) r.value *= 1 + drift;
 }
 
+// --- Біржа, міжнародна торгівля, події ---
+function ensureWorld(s) {
+  if (!s.stocks || typeof s.stocks !== 'object') s.stocks = {};
+  if (!s.portfolio || typeof s.portfolio !== 'object') s.portfolio = {};
+  for (const t of STOCKS) {
+    const st = s.stocks[t.sym];
+    if (!st || !(st.price > 0)) s.stocks[t.sym] = { price: t.price, hist: [t.price] };
+    else if (!Array.isArray(st.hist)) st.hist = [st.price];
+    const pf = s.portfolio[t.sym];
+    if (pf && !(pf.qty > 0)) delete s.portfolio[t.sym];
+    else if (pf) { pf.qty = Math.floor(pf.qty); if (!(pf.avg > 0)) pf.avg = s.stocks[t.sym].price; }
+  }
+  s.fx = Number.isFinite(s.fx) ? Math.min(90, Math.max(25, s.fx)) : FX_BASE;
+  s.events = (Array.isArray(s.events) ? s.events : []).filter(e => e && EVENT_DEFS[e.id] && e.daysLeft > 0);
+  if (!s.pendingExport || !Number.isFinite(s.pendingExport.revenue)) s.pendingExport = { revenue: 0, cogs: 0 };
+  if (!s.exportLog || typeof s.exportLog !== 'object') s.exportLog = { day: 0, qty: 0 };
+}
+function portfolioValue() {
+  const g = GameState;
+  return Object.entries(g.portfolio).reduce((n, [sym, p]) => n + p.qty * g.stocks[sym].price, 0);
+}
+function buyStock(sym, qty) {
+  const g = GameState; qty = Math.floor(qty);
+  if (!g.stocks[sym] || !Number.isFinite(qty) || qty <= 0) return { ok: false, reason: 'Вкажіть кількість акцій.' };
+  const unit = g.stocks[sym].price * 1.005, cost = unit * qty; // комісія 0,5%
+  if (g.balance < cost) return { ok: false, reason: 'Недостатньо коштів для купівлі акцій.' };
+  const p = g.portfolio[sym] || { qty: 0, avg: unit };
+  p.avg = (p.qty * p.avg + qty * unit) / (p.qty + qty); p.qty += qty;
+  g.portfolio[sym] = p; g.balance -= cost;
+  return { ok: true, reason: 'Куплено ' + qty + ' акцій ' + sym + ' за ' + Math.round(cost).toLocaleString('uk-UA') + ' ₴.' };
+}
+function sellStock(sym, qty) {
+  const g = GameState, p = g.portfolio[sym]; qty = Math.floor(qty);
+  if (!p) return { ok: false, reason: 'У вас немає акцій ' + sym + '.' };
+  if (!Number.isFinite(qty) || qty <= 0) return { ok: false, reason: 'Вкажіть кількість акцій.' };
+  qty = Math.min(qty, p.qty);
+  const proceeds = qty * g.stocks[sym].price * 0.995, gain = proceeds - qty * p.avg;
+  const tax = gain > 0 ? gain * taxRate() : 0; // податок на приріст капіталу
+  g.balance += proceeds - tax; g.totals.tax += tax;
+  p.qty -= qty; if (p.qty <= 0) delete g.portfolio[sym];
+  return { ok: true, reason: 'Продано ' + qty + ' акцій ' + sym + (tax > 0 ? ' (податок ' + Math.round(tax).toLocaleString('uk-UA') + ' ₴)' : '') + '.' };
+}
+function exportRoom() { const l = GameState.exportLog; return l.day === GameState.day ? EXPORT_DAILY_LIMIT - l.qty : EXPORT_DAILY_LIMIT; }
+function exportUnitPrice() { const g = GameState; return g.price * (g.fx / FX_BASE) * 1.15 * 0.9; } // націнка 15%, мито 10%
+function exportGoods(qty) {
+  const g = GameState; qty = Math.floor(qty);
+  if (!Number.isFinite(qty) || qty <= 0) return { ok: false, reason: 'Вкажіть кількість.' };
+  if (qty > g.stock) return { ok: false, reason: 'На складі лише ' + g.stock + ' од.' };
+  if (qty > exportRoom()) return { ok: false, reason: 'Денний ліміт експорту: ' + EXPORT_DAILY_LIMIT + ' од. (залишилось ' + exportRoom() + ').' };
+  g.pendingExport.revenue += qty * exportUnitPrice();
+  g.pendingExport.cogs += qty * g.stockAvgCost;
+  g.stock -= qty;
+  if (g.exportLog.day !== g.day) g.exportLog = { day: g.day, qty: 0 };
+  g.exportLog.qty += qty; g.totals.exports = (g.totals.exports || 0) + qty;
+  return { ok: true, reason: 'Експорт ' + qty + ' од.: виручка надійде в підсумку дня.' };
+}
+function eventDemandFx() { return GameState.events.reduce((n, e) => n * (EVENT_DEFS[e.id].demand || 1), 1); }
+function eventCostFx() { return GameState.events.reduce((n, e) => n * (EVENT_DEFS[e.id].cost || 1), 1); }
+function eventMarketDrift() { return GameState.events.reduce((n, e) => n + (EVENT_DEFS[e.id].market || 0), 0); }
+function triggerInstantEvent(kind) {
+  const g = GameState;
+  if (kind === 'audit') {
+    const fine = Math.min(100000, Math.max(5000, g.balance * 0.02));
+    if (g.balance < fine * 2) return;
+    g.balance -= fine; g.pendingPurchases += fine; g.totals.fines = (g.totals.fines || 0) + fine;
+    Notifier.push('Податкова перевірка: штраф ' + Math.round(fine).toLocaleString('uk-UA') + ' ₴.', 'danger', true);
+  } else if (kind === 'fire' && g.equipment.length) {
+    const e = g.equipment[Math.floor(Math.random() * g.equipment.length)];
+    e.wear = Math.min(1, e.wear + 0.25);
+    Notifier.push('Аварія: обладнання #' + e.id + ' пошкоджено (+25% зносу).', 'danger', true);
+  } else if (kind === 'inflation') {
+    g.inflation *= 1.01; Notifier.push('Інфляційний сплеск: ціни зросли на 1%.', 'warning', true);
+  } else if (kind === 'fxshock') {
+    g.fx = Math.min(90, g.fx * 1.12); Notifier.push('Валютний шок: курс різко зріс.', 'warning', true);
+  }
+}
+function worldDaily() {
+  const g = GameState;
+  for (const t of STOCKS) {
+    const st = g.stocks[t.sym];
+    const ret = (Math.random() - 0.5) * 2 * t.vol + t.beta * ((g.crisis ? -0.004 : 0.0002) + eventMarketDrift());
+    st.price = Math.max(1, st.price * (1 + ret));
+    st.hist.push(st.price); if (st.hist.length > 30) st.hist.shift();
+  }
+  g.fx += (FX_BASE * g.inflation - g.fx) * 0.01 + g.fx * ((Math.random() - 0.5) * 0.01 + (g.crisis ? 0.002 : 0));
+  g.fx = Math.min(90, Math.max(25, g.fx));
+  for (let i = g.events.length - 1; i >= 0; i--) if (--g.events[i].daysLeft <= 0) g.events.splice(i, 1);
+  if (Math.random() < 0.05) {
+    const pool = Object.keys(EVENT_DEFS).concat(INSTANT_EVENTS), id = pool[Math.floor(Math.random() * pool.length)];
+    if (EVENT_DEFS[id]) {
+      if (!g.events.some(e => e.id === id)) {
+        g.events.push({ id, daysLeft: EVENT_DEFS[id].days });
+        Notifier.push('Подія: «' + EVENT_DEFS[id].title + '» (' + EVENT_DEFS[id].text + ', ' + EVENT_DEFS[id].days + ' дн.).', 'info', true);
+      }
+    } else triggerInstantEvent(id);
+  }
+}
+
 // --- Працівники ---
 function workerPower(e) {
   const r = ROLES[e.role || 'worker'];
@@ -900,7 +1026,7 @@ function workerPower(e) {
   return e.skill * (1 - e.fatigue * 0.7) * (0.8 + 0.2 * (e.motivation === undefined ? 1 : e.motivation));
 }
 function roleCount(role) { return GameState.staff.filter(e => (e.role || 'worker') === role).length; }
-function marketSalary(role) { return Math.round(ROLES[role].base * GameState.inflation / 100) * 100; }
+function marketSalary(role) { return Math.round(ROLES[role].base * GameState.inflation * C().wage / 100) * 100; }
 function managerCoverage() {
   const crew = GameState.staff.length - roleCount('manager');
   return crew <= 0 ? 0 : Math.min(1, roleCount('manager') * 8 / crew);
@@ -910,7 +1036,7 @@ function staffDemandBonus() { return 1 + Math.min(0.2, roleCount('sales') * 0.04
 function hireRole(role) {
   const g = GameState, r = ROLES[role];
   if (!r) return { ok: false, reason: 'Невідома професія.' };
-  const salary = role === 'worker' ? 12000 : marketSalary(role);
+  const salary = marketSalary(role);
   g.staff.push({ salary, skill: 1.0, fatigue: 0, experience: 0, role, motivation: 0.8 });
   return { ok: true, reason: 'Найнято: ' + r.name + ' (оклад ' + salary.toLocaleString('uk-UA') + ' ₴/міс).' };
 }
@@ -974,7 +1100,7 @@ function withdrawMoney(amount) {
 function accrueDeposit() {
   const g = GameState;
   if (g.deposit <= 0) return;
-  const gain = g.deposit * CONFIG.DEPOSIT_RATE / 365, tax = gain * CONFIG.TAX_RATE;
+  const gain = g.deposit * CONFIG.DEPOSIT_RATE / 365, tax = gain * taxRate();
   g.deposit += gain - tax; g.totals.tax += tax; // податок з відсотків одразу утримується
 }
 function balanceSheet() {
@@ -982,7 +1108,7 @@ function balanceSheet() {
   const equip = g.equipment.reduce((n, e) => n + EQUIP_TYPES[e.type].cost * (1 - 0.5 * e.wear), 0);
   const biz = g.businesses.reduce((n, b) => n + b.invested, 0);
   const prop = g.businesses.reduce((n, b) => n + (b.owned ? b.propertyValue : 0), 0) + g.realty.reduce((n, r) => n + r.value, 0);
-  const assets = { cash: g.balance, stock: g.stock * g.stockAvgCost, deposit: g.deposit, equip, biz, prop };
+  const assets = { cash: g.balance, stock: g.stock * g.stockAvgCost, deposit: g.deposit, equip, biz, prop, invest: portfolioValue() };
   const total = Object.values(assets).reduce((a, b) => a + b, 0);
   const debt = totalDebt();
   return { assets, total, debt, equity: total - debt };
@@ -1001,7 +1127,7 @@ function demand() {
 
   return Math.max(0, Math.round(
     g.baseDemand * priceFx * season * crisisFx * compFx *
-    (0.7 + 0.3 * g.reputation) * staffDemandBonus() * marketingFx()
+    (0.7 + 0.3 * g.reputation) * staffDemandBonus() * marketingFx() * eventDemandFx()
   ));
 }
 
@@ -1015,8 +1141,8 @@ function sales() {
 function dayFinances() {
   const g = GameState;
   const buyers = sales();
-  const revenue = buyers * g.price * g.inflation;
-  const cogs = buyers * (g.stockAvgCost > 0 ? g.stockAvgCost : g.productCost * g.inflation);
+  const revenue = buyers * g.price * g.inflation + g.pendingExport.revenue;
+  const cogs = buyers * (g.stockAvgCost > 0 ? g.stockAvgCost : g.productCost * g.inflation) + g.pendingExport.cogs;
   const salaries = g.staff.reduce((s, e) => s + e.salary, 0) / 30;
   const overhead = (g.rent + g.utilities + g.maintenance) / 30 * g.inflation;
 
@@ -1111,7 +1237,7 @@ function endDay() {
   const hadCrisis = Boolean(g.crisis);
 
   // 1. Інфляція
-  g.inflation *= (1 + CONFIG.INFLATION / 365);
+  g.inflation *= (1 + C().infl / 365);
 
   // 2. Криза (рідко)
   if (!g.crisis && Math.random() < 1 / 300) {
@@ -1129,6 +1255,7 @@ function endDay() {
   accrueDeposit();
   rivalsDaily();
   propertyDaily();
+  worldDaily();
 
   // 4. Склад: доставки та авто-закупівля, потім фінанси
   processDeliveries();
@@ -1141,6 +1268,7 @@ function endDay() {
   fin.purchases = g.pendingPurchases;
   g.totals.purchases = (g.totals.purchases || 0) + g.pendingPurchases;
   g.pendingPurchases = 0;
+  g.pendingExport = { revenue: 0, cogs: 0 };
   reputationDaily();
   g.taxLossCarry = fin.carryAfter;
 
@@ -1163,11 +1291,118 @@ function endDay() {
     type
   );
 
+  checkGoals();
   g.day++;
   return fin;
 }
 
 ;
+// --- Країни, потреби ринків і каталог товарів ---
+const COUNTRIES = {
+  ua: { name: 'Україна', flag: '🇺🇦', lvl: 1, vol: 1, wage: 1, tax: 0.18, infl: 0.02, rivalN: 3, rivalMax: 6, rs: 1, ag: 0, goal: 0, fee: 0,
+    need: { food: 1.4, home: 1.0, tech: 0.6, auto: 0.6, style: 0.9 },
+    note: 'Базові потреби: їжа, ремонт і побут. Купівельна спроможність низька, тому техніка й авто — нішеві. Дешева праця, м’яка конкуренція.',
+    names: ['Альфа-Трейд', 'Мега-Торг', 'Нова Лінія', 'Прайм Груп', 'ЕкоМаркет', 'Вектор', 'Оптима', 'Сфера'] },
+  fr: { name: 'Франція', flag: '🇫🇷', lvl: 2, vol: 0.9, wage: 2.3, tax: 0.25, infl: 0.015, rivalN: 4, rivalMax: 7, rs: 1.1, ag: 0.1, goal: 1200000, fee: 250000,
+    need: { food: 1.2, home: 1.0, tech: 0.9, auto: 0.8, style: 1.5 },
+    note: 'Гастрономія, мода й косметика. Високі ціни та якість, дорога праця, податок 25%. Конкуренти — сильні місцеві бренди.',
+    names: ['Maison Dupont', 'Groupe Lumière', 'Bleu & Cie', 'Paris Négoce', 'Atelier Rive', 'Lyon Trade', 'Gaulois SA', 'Rivoli Plus'] },
+  us: { name: 'Америка', flag: '🇺🇸', lvl: 3, vol: 1.6, wage: 3.2, tax: 0.21, infl: 0.025, rivalN: 5, rivalMax: 8, rs: 1.2, ag: 0.15, goal: 6000000, fee: 1000000,
+    need: { food: 1.0, home: 1.2, tech: 1.4, auto: 1.6, style: 1.1 },
+    note: 'Великий платоспроможний ринок: технології, авто, фастфуд. Дуже дорога праця та жорстка конкуренція корпорацій.',
+    names: ['Liberty Corp', 'Eagle Retail', 'Titan Goods', 'Silicon Mart', 'Patriot Supply', 'Metro Union', 'Prime & Co', 'Frontier Inc'] },
+  cn: { name: 'Китай', flag: '🇨🇳', lvl: 0.8, vol: 3, wage: 1.3, tax: 0.25, infl: 0.01, rivalN: 6, rivalMax: 8, rs: 1.3, ag: 0.35, goal: 25000000, fee: 3000000,
+    need: { food: 1.1, home: 1.2, tech: 1.8, auto: 1.3, style: 1.0 },
+    note: 'Найбільший за обсягом ринок, лідер електроніки й електромобілів. Низькі ціни та маржа, масштаб вирішує. Конкуренти агресивні й демпінгують.',
+    names: ['Huaxing 华兴', 'Longteng 龙腾', 'Dongfang 东方', 'Jinshan 金山', 'Tiancheng 天成', 'Wanda 万达', 'Xinghe 星河', 'Baichuan 百川'] }
+};
+const COUNTRY_ORDER = ['ua', 'fr', 'us', 'cn'];
+const WIN_EQUITY = 100000000;
+const CATS = { food: 'Продукти', home: 'Дім і побут', tech: 'Техніка та електроніка', auto: 'Авто й мобільність', style: 'Одяг і краса' };
+// id, назва, іконка, категорія, собівартість (рівень України), множник попиту, мін. R&D, країни ('' = усі)
+const GOODS = {};
+[
+  ['basic', 'Універсальний товар', '🏷️', 'home', 150, 1, 0, ''],
+  ['bread', 'Хліб', '🍞', 'food', 40, 1.8, 0, ''], ['milk', 'Молочна продукція', '🥛', 'food', 70, 1.5, 0, ''],
+  ['salo', 'Ковбаси та сало', '🥓', 'food', 110, 1.2, 0, 'ua'], ['croissant', 'Круасани й випічка', '🥐', 'food', 60, 1.5, 0, 'fr'],
+  ['cheese', 'Сир і вино', '🧀', 'food', 220, 0.8, 1, 'fr'], ['burger', 'Фастфуд-набори', '🍔', 'food', 80, 1.6, 0, 'us'],
+  ['noodle', 'Локшина й рис', '🍜', 'food', 35, 2, 0, 'cn'],
+  ['dishes', 'Посуд', '🍽️', 'home', 90, 1.2, 0, ''], ['furniture', 'Меблі', '🛋️', 'home', 400, 0.45, 1, ''],
+  ['appliance', 'Побутова техніка', '🧺', 'home', 900, 0.25, 2, ''],
+  ['cables', 'Кабелі та аксесуари', '🔌', 'tech', 120, 1, 0, ''], ['chips', 'Електронні компоненти', '🔧', 'tech', 150, 1, 1, 'us,cn'],
+  ['phone', 'Смартфони', '📱', 'tech', 2800, 0.06, 2, ''], ['laptop', 'Ноутбуки', '💻', 'tech', 5000, 0.035, 3, ''],
+  ['drone', 'Дрони', '🚁', 'tech', 2400, 0.06, 3, 'us,cn'],
+  ['parts', 'Автозапчастини', '⚙️', 'auto', 300, 0.5, 1, ''], ['tires', 'Шини', '🛞', 'auto', 600, 0.3, 1, ''],
+  ['ebike', 'Електровелосипеди', '🚲', 'auto', 2500, 0.07, 2, 'fr,us,cn'], ['ev', 'Електромобілі', '🚗', 'auto', 40000, 0.012, 5, 'fr,us,cn'],
+  ['clothes', 'Одяг', '👕', 'style', 200, 0.9, 0, ''], ['shoes', 'Взуття', '👟', 'style', 350, 0.55, 0, ''],
+  ['cosmetic', 'Косметика', '💄', 'style', 150, 0.9, 1, 'fr,us,cn'], ['luxury', 'Розкішні аксесуари', '👜', 'style', 1500, 0.05, 3, 'fr,us']
+].forEach(r => { GOODS[r[0]] = { id: r[0], name: r[1], icon: r[2], cat: r[3], cost: r[4], d: r[5], rd: r[6], only: r[7] }; });
+
+const C = s => COUNTRIES[(s || GameState).country] || COUNTRIES.ua;
+function goodsHere(s) { const c = (s || GameState).country; return Object.values(GOODS).filter(x => !x.only || x.only.split(',').includes(c)); }
+function productDemandScale(s, gd) { return gd.d * (C(s).need[gd.cat] || 1) * C(s).vol; }
+function ensureCountry(s) {
+  if (!COUNTRIES[s.country]) s.country = 'ua';
+  s.unlocked = (Array.isArray(s.unlocked) ? s.unlocked : ['ua']).filter(x => COUNTRIES[x]);
+  if (!s.unlocked.includes('ua')) s.unlocked.unshift('ua');
+  if (!s.unlocked.includes(s.country)) s.unlocked.push(s.country);
+  if (!GOODS[s.productId]) s.productId = 'basic';
+  if (!s.mkt || typeof s.mkt !== 'object') s.mkt = {};
+  if (!s.goalNote || typeof s.goalNote !== 'object') s.goalNote = {};
+  if (!(s.demScale > 0)) s.demScale = 1;
+}
+function applyProduct(s, id) {
+  const gd = GOODS[id] || GOODS.basic, c = C(s);
+  s.productId = gd.id; s.productCost = Math.round(gd.cost * c.lvl); s.price = Math.round(gd.cost * 2 * c.lvl);
+  s.demScale = productDemandScale(s, gd); s.baseMarketDemand = Math.max(1, Math.round(120 * s.demScale));
+  for (const r of (s.rivals || [])) r.price = s.price * (0.92 + Math.random() * 0.16);
+  syncBusinesses(s);
+}
+function liquidateStock(s) { const v = Math.round(s.stock * s.stockAvgCost * 0.8); s.balance += v; s.stock = 0; return v; }
+function minOrderQty(id) { return Math.max(1, Math.round(SUPPLIERS[id].minOrder * Math.min(1, GameState.demScale))); }
+function setProduct(id) {
+  const g = GameState, gd = GOODS[id];
+  if (!gd || !goodsHere().includes(gd)) return { ok: false, reason: 'Цей товар недоступний на ринку країни.' };
+  if (gd.id === g.productId) return { ok: false, reason: 'Цей товар уже виробляється.' };
+  if (g.rdLevel < gd.rd) return { ok: false, reason: 'Потрібен R&D рівень ' + gd.rd + ' (розділ «Розвиток»).' };
+  if (g.orders.length) return { ok: false, reason: 'Дочекайтеся доставки замовлень у дорозі.' };
+  const v = liquidateStock(g); applyProduct(g, id); g.stockAvgCost = g.productCost * g.inflation;
+  return { ok: true, reason: 'Новий товар: ' + gd.name + '. Залишки викуплено за ' + Views.fmt(v) + '. Ціна: ' + Views.fmt(g.price) + '.' };
+}
+function nextCountry() { return COUNTRY_ORDER.find(x => !GameState.unlocked.includes(x)); }
+function switchCountry(id) {
+  const g = GameState;
+  if (!COUNTRIES[id] || !g.unlocked.includes(id)) return { ok: false, reason: 'Ринок ще не відкрито.' };
+  if (id === g.country) return { ok: false, reason: 'Ви вже працюєте на цьому ринку.' };
+  if (g.orders.length) return { ok: false, reason: 'Спочатку дочекайтеся доставки замовлень у дорозі.' };
+  const v = liquidateStock(g);
+  g.mkt[g.country] = { rivals: g.rivals, nextRivalId: g.nextRivalId, productId: g.productId };
+  g.country = id;
+  const m = g.mkt[id], c = C(g), sv = m && GOODS[m.productId];
+  let pid = sv && goodsHere(g).includes(sv) && g.rdLevel >= sv.rd ? sv.id : null;
+  if (!pid) pid = goodsHere(g).filter(x => x.rd <= g.rdLevel).sort((a, b) => a.cost - b.cost)[0].id;
+  g.rivals = m ? m.rivals : []; g.nextRivalId = m ? m.nextRivalId : 1;
+  applyProduct(g, pid);
+  if (!m) for (let i = 0; i < c.rivalN; i++) g.rivals.push(makeRival(g));
+  g.competitors = g.rivals.length; g.stockAvgCost = g.productCost * g.inflation;
+  return { ok: true, reason: 'Ринок: ' + c.flag + ' ' + c.name + '. Товар: ' + GOODS[pid].name + '. Залишки викуплено за ' + Views.fmt(v) + '.' };
+}
+function expandCountry(id) {
+  const g = GameState, c = COUNTRIES[id];
+  if (!c || g.unlocked.includes(id)) return { ok: false, reason: 'Ринок уже відкрито.' };
+  if (id !== nextCountry()) return { ok: false, reason: 'Спочатку відкрийте попередню країну.' };
+  if (balanceSheet().equity < c.goal) return { ok: false, reason: 'Ціль не виконано: потрібен власний капітал ' + Views.fmt(c.goal) + '.' };
+  if (g.balance < c.fee) return { ok: false, reason: 'Недостатньо коштів для виходу на ринок (' + Views.fmt(c.fee) + ').' };
+  g.balance -= c.fee; g.totals.capex = (g.totals.capex || 0) + c.fee; g.unlocked.push(id);
+  const r = switchCountry(id);
+  return { ok: true, reason: 'Відкрито ринок: ' + c.flag + ' ' + c.name + '! ' + (r.ok ? r.reason : 'Перейдіть на нього в «Світ», коли прибудуть замовлення.') };
+}
+function checkGoals() {
+  const g = GameState, n = nextCountry(), eq = balanceSheet().equity;
+  if (n && eq >= COUNTRIES[n].goal && !g.goalNote[n]) { g.goalNote[n] = 1; Notifier.push('Ціль виконано! Можна відкрити ринок: ' + COUNTRIES[n].flag + ' ' + COUNTRIES[n].name + ' (розділ «Світ»).', 'success', true); }
+  if (!n && eq >= WIN_EQUITY && !g.won) { g.won = true; Notifier.push('🏆 Перемога! Імперія охопила чотири країни і перевищила ' + Views.fmt(WIN_EQUITY) + '.', 'success', true); }
+}
+
 const Notifier = {
   push(text, type = 'info', showToast = false) {
     const entry = {
@@ -1241,7 +1476,7 @@ const Views = {
 
     return `
       <div class="section-header">
-        <h2>Огляд імперії</h2>
+        <h2>Огляд імперії · ${C().flag} ${C().name}</h2>
         <button id="btn-reset-game" class="btn btn-sm btn-danger">Скинути прогрес</button>
       </div>
 
@@ -1258,7 +1493,7 @@ const Views = {
           <div class="text-muted">Сезонний коеф.: x${seasonCoef}</div>
         </div>
         <div class="card">
-          <div class="card-title">Ціна реалізації</div>
+          <div class="card-title">Ціна · ${GOODS[g.productId].icon} ${GOODS[g.productId].name}</div>
           <div class="card-metric">${this.fmt(g.price)}</div>
           <div class="text-muted">Базова собівартість: ${this.fmt(g.productCost)}</div>
         </div>
@@ -1293,7 +1528,7 @@ const Views = {
               <tr><th>Собівартість (COGS)</th><td class="mono text-danger">-${this.fmt(last.cogs)}</td></tr>
               <tr><th>Зарплати (денні)</th><td class="mono text-danger">-${this.fmt(last.salaries)}</td></tr>
               <tr><th>Накладні витрати</th><td class="mono text-danger">-${this.fmt(last.overhead)}</td></tr>
-              <tr><th>Податок (${CONFIG.TAX_RATE * 100}%)</th><td class="mono text-danger">-${this.fmt(last.tax)}</td></tr>
+              <tr><th>Податок (${Math.round(taxRate() * 100)}%)</th><td class="mono text-danger">-${this.fmt(last.tax)}</td></tr>
               <tr><th>Чистий прибуток</th><td class="mono"><b>${this.fmt(last.net)}</b></td></tr>
             </table>
           </div>
@@ -1382,7 +1617,7 @@ const Views = {
     const dailySalaries = g.staff.reduce((n, e) => n + e.salary, 0) / 30;
     const hireBtns = Object.entries(ROLES).map(([k, r]) => `
       <div class="card"><div class="card-title">${r.name}</div>
-        <div class="card-metric">${this.fmt(k === 'worker' ? 12000 : marketSalary(k))}/міс</div>
+        <div class="card-metric">${this.fmt(marketSalary(k))}/міс</div>
         <div class="text-muted">${r.info}</div>
         <button class="btn btn-sm btn-primary" style="margin-top:8px" data-hire-role="${k}">Найняти</button></div>`).join('');
     return `
@@ -1494,7 +1729,7 @@ const Views = {
       <div class="card">
         <div class="card-title">${sup.name}</div>
         <div class="card-metric">${this.fmt(supplierPrice(id))} / од.</div>
-        <div class="text-muted">Доставка: ${sup.days === 0 ? 'миттєво' : sup.days + ' дн.'} · надійність ${Math.round(sup.reliability * 100)}% · мін. ${sup.minOrder} од.</div>
+        <div class="text-muted">Доставка: ${sup.days === 0 ? 'миттєво' : sup.days + ' дн.'} · надійність ${Math.round(sup.reliability * 100)}% · мін. ${minOrderQty(id)} од.</div>
         <button class="btn btn-sm btn-primary" style="margin-top:8px" data-order-sup="${id}">Замовити</button>
       </div>`).join('');
     const rows = g.orders.length === 0 ? '<tr><td colspan="5" class="text-muted">Активних замовлень немає.</td></tr>' :
@@ -1527,6 +1762,7 @@ const Views = {
         <thead><tr><th>№</th><th>Постачальник</th><th>Кількість</th><th>Сума</th><th>Прибуття</th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>
+      ${this.tradeBlock()}
     `;
   },
 
@@ -1596,7 +1832,7 @@ const Views = {
             <tr>
               <td>Податок на прибуток</td>
               <td class="mono text-danger">-${this.fmt(preview.tax)}</td>
-              <td class="text-muted">Ставка ${CONFIG.TAX_RATE * 100}%; враховано перенесений збиток (залишок ${this.fmt(preview.carryAfter)})</td>
+              <td class="text-muted">Ставка ${Math.round(taxRate() * 100)}%; враховано перенесений збиток (залишок ${this.fmt(preview.carryAfter)})</td>
             </tr>
             <tr>
               <td><b>Чистий грошовий потік</b></td>
@@ -1616,7 +1852,7 @@ const Views = {
     return `
       <h3 style="margin:16px 0 8px;">Баланс компанії (активи та пасиви)</h3>
       <div class="table-wrap"><table><tbody>
-        ${row('Гроші', a.cash)}${row('Товарні запаси', a.stock)}${row('Депозит', a.deposit)}${row('Обладнання (залишкова вартість)', a.equip)}${row('Вкладення в підприємства', a.biz)}${row('Нерухомість', a.prop)}
+        ${row('Гроші', a.cash)}${row('Товарні запаси', a.stock)}${row('Депозит', a.deposit)}${row('Обладнання (залишкова вартість)', a.equip)}${row('Вкладення в підприємства', a.biz)}${row('Нерухомість', a.prop)}${row('Цінні папери', a.invest)}
         <tr><th>Активи разом</th><td class="mono"><b>${this.fmt(b.total)}</b></td></tr>
         <tr><td>Кредити (пасиви)</td><td class="mono text-danger">${this.fmt(b.debt)}</td></tr>
         <tr><th>Власний капітал</th><td class="mono ${b.equity >= 0 ? 'text-success' : 'text-danger'}"><b>${this.fmt(b.equity)}</b></td></tr>
@@ -1636,7 +1872,7 @@ const Views = {
       <div class="grid-cards">
         <div class="card">
           <div class="card-title">Ставка податку на прибуток</div>
-          <div class="card-metric">${(CONFIG.TAX_RATE * 100).toFixed(0)}%</div>
+          <div class="card-metric">${(Math.round(taxRate() * 100)).toFixed(0)}%</div>
           <div class="text-muted">Стягується автоматично з позитивного прибутку</div>
         </div>
         <div class="card">
@@ -1693,7 +1929,7 @@ const Views = {
       </div>
 
       <div class="card" style="margin-bottom: 16px;">
-        <h3>Депозит (${(CONFIG.DEPOSIT_RATE * 100).toFixed(0)}% річних, податок ${CONFIG.TAX_RATE * 100}%)</h3>
+        <h3>Депозит (${(CONFIG.DEPOSIT_RATE * 100).toFixed(0)}% річних, податок ${Math.round(taxRate() * 100)}%)</h3>
         <div class="card-metric">${this.fmt(g.deposit)}</div>
         <div class="control-row">
           <input id="inp-deposit-amt" type="number" min="1000" step="1000" value="10000">
@@ -1731,7 +1967,53 @@ const Views = {
           </tbody>
         </table>
       </div>
+      ${this.exchange()}
     `;
+  },
+
+  exchange() {
+    const g = GameState;
+    const rows = STOCKS.map(t => {
+      const st = g.stocks[t.sym], prev = st.hist.length > 1 ? st.hist[st.hist.length - 2] : st.price, ch = (st.price / prev - 1) * 100;
+      const p = g.portfolio[t.sym];
+      return `<tr><td><b>${t.sym}</b><div class="text-muted">${t.name}</div></td><td class="mono">${this.fmt(st.price)}</td>
+        <td class="mono ${ch >= 0 ? 'text-success' : 'text-danger'}">${ch >= 0 ? '+' : ''}${ch.toFixed(2)}%</td>
+        <td class="mono">${p ? p.qty + ' (сер. ' + this.fmt(p.avg) + ')' : '—'}</td>
+        <td><button class="btn btn-sm btn-primary" data-buy-stock="${t.sym}">Купити</button> <button class="btn btn-sm" data-sell-stock="${t.sym}" ${p ? '' : 'disabled'}>Продати</button></td></tr>`;
+    }).join('');
+    return `
+      <h3 style="margin:16px 0 8px;">Фондова біржа</h3>
+      <div class="card"><div class="card-title">Портфель</div><div class="card-metric">${this.fmt(portfolioValue())}</div>
+        <div class="text-muted">Комісія 0,5%; податок ${(taxRate() * 100).toFixed(0)}% на прибуток при продажу. Під час кризи ринок падає.</div>
+        <div class="control-row"><input id="inp-stock-qty" type="number" min="1" step="1" value="10"></div></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Акція</th><th>Ціна</th><th>За день</th><th>У портфелі</th><th>Дії</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+  },
+
+  tradeBlock() {
+    const g = GameState;
+    return `
+      <h3 style="margin:16px 0 8px;">Міжнародна торгівля</h3>
+      <div class="grid-cards">
+        <div class="card"><div class="card-title">Курс валюти</div><div class="card-metric">${g.fx.toFixed(2)}</div><div class="text-muted">Впливає на ціну імпорту та експорту</div></div>
+        <div class="card"><div class="card-title">Експорт товарів</div><div class="card-metric">${this.fmt(exportUnitPrice())} / од.</div>
+          <div class="text-muted">Націнка 15%, мито 10%. Залишок ліміту сьогодні: ${exportRoom()} од.</div>
+          <div class="control-row"><input id="inp-export-qty" type="number" min="1" step="10" value="20"><button id="btn-export" class="btn btn-primary">Експортувати</button></div></div>
+      </div>`;
+  },
+
+  worldBlock() {
+    const g = GameState;
+    const ev = g.events.length === 0 ? '<span class="text-muted">Особливих подій немає.</span>' :
+      g.events.map(e => `<div>${EVENT_DEFS[e.id].title}: ${EVENT_DEFS[e.id].text} (ще ${e.daysLeft} дн.)</div>`).join('');
+    return `
+      <h3 style="margin:16px 0 8px;">Світова економіка</h3>
+      <div class="grid-cards">
+        <div class="card"><div class="card-title">Стан економіки</div><div class="card-metric ${g.crisis ? 'text-danger' : ''}">${g.crisis ? 'Криза (' + g.crisis.daysLeft + ' дн.)' : 'Стабільна'}</div></div>
+        <div class="card"><div class="card-title">Накопичена інфляція</div><div class="card-metric">${((g.inflation - 1) * 100).toFixed(1)}%</div></div>
+        <div class="card"><div class="card-title">Активні події</div>${ev}</div>
+      </div>`;
   },
 
   // 10. РОЗВИТОК
@@ -1755,6 +2037,7 @@ const Views = {
         <p class="text-muted">Кожен рівень дає +6% до попиту.</p>
         <button id="btn-rd" class="btn btn-primary" ${g.rdLevel >= 5 || g.balance < rdCost() ? 'disabled' : ''}>${g.rdLevel >= 5 ? 'Макс.' : 'Інвестувати ' + this.fmt(rdCost())}</button>
       </div>
+      ${this.worldBlock()}
     `;
   },
 
@@ -1779,6 +2062,58 @@ const Views = {
       </table></div>
       <p class="text-muted">Конкуренти змінюють ціни, посилюються, якщо ваші ціни вищі, і банкрутують, якщо слабшають. Нові виходять на ринок.</p>
     `;
+  },
+
+  // КРАЇНИ
+  world() {
+    const g = GameState, eq = balanceSheet().equity, nx = nextCountry();
+    const cards = COUNTRY_ORDER.map(id => {
+      const c = COUNTRIES[id], open = g.unlocked.includes(id), act = g.country === id;
+      const needs = Object.entries(CATS).map(([k, n]) => `<div>${n}: <b class="mono ${c.need[k] >= 1.3 ? 'text-success' : c.need[k] < 0.8 ? 'text-danger' : ''}">×${c.need[k]}</b></div>`).join('');
+      let action;
+      if (act) action = '<span class="badge badge-info">Активний ринок</span>';
+      else if (open) action = `<button class="btn btn-sm btn-primary" data-goto-country="${id}">Перейти на ринок</button>`;
+      else if (id === nx) {
+        const pct = Math.min(100, Math.round(eq / c.goal * 100));
+        action = `<div class="text-muted">Ціль: власний капітал ${this.fmt(c.goal)}<br>Зараз: ${this.fmt(eq)} (${pct}%)</div>
+          <div style="height:6px;background:var(--bg-app);border-radius:4px;margin:6px 0"><div style="height:6px;width:${pct}%;background:var(--accent);border-radius:4px"></div></div>
+          <button class="btn btn-sm btn-primary" data-expand-country="${id}" ${eq < c.goal || g.balance < c.fee ? 'disabled' : ''}>Відкрити ринок · ${this.fmt(c.fee)}</button>`;
+      } else action = '<span class="text-muted">Відкрийте попередню країну</span>';
+      return `<div class="card"${act ? ' style="border-color:var(--accent)"' : ''}>
+        <div class="card-title">${c.flag} ${c.name}</div>
+        <p class="text-muted" style="margin-bottom:8px">${c.note}</p>
+        ${needs}
+        <div class="text-muted" style="margin:8px 0">Ціни ×${c.lvl} · обсяг ринку ×${c.vol} · зарплати ×${c.wage} · податок ${Math.round(c.tax * 100)}% · інфляція ${(c.infl * 100).toFixed(1)}%<br>Конкуренти: до ${c.rivalMax}, сила ×${c.rs}${c.ag >= 0.3 ? ', демпінгують' : ''}</div>
+        ${action}</div>`;
+    }).join('');
+    return `
+      <div class="section-header"><h2>Світові ринки</h2></div>
+      <p class="text-muted" style="margin-bottom:12px">Виконайте ціль країни, щоб відкрити наступну: Україна → Франція → Америка → Китай. Кожен ринок має свої потреби, ціни, зарплати, податки й конкурентів. Власний капітал ${this.fmt(eq)}. ${nx ? '' : 'Усі ринки відкрито. Ціль перемоги: ' + this.fmt(WIN_EQUITY) + '.'}</p>
+      <div class="grid-cards">${cards}</div>
+      <p class="text-muted">При зміні ринку залишки товару викуповуються за 80% собівартості. Підприємства, персонал, кредити й депозит спільні.</p>`;
+  },
+
+  // КАТАЛОГ ТОВАРІВ
+  goods() {
+    const g = GameState, c = C(), list = goodsHere(), cur = GOODS[g.productId];
+    const blocks = Object.entries(CATS).map(([k, n]) => {
+      const items = list.filter(x => x.cat === k);
+      if (!items.length) return '';
+      return `<h3 style="margin:16px 0 8px;">${n} · потреба ×${c.need[k]}</h3><div class="grid-cards">` + items.map(x => {
+        const lock = g.rdLevel < x.rd, on = x.id === g.productId;
+        return `<div class="card"${on ? ' style="border-color:var(--accent)"' : ''}>
+          <div class="card-title">${x.icon} ${x.name}</div>
+          <div class="card-metric">${this.fmt(x.cost * 2 * c.lvl)}</div>
+          <div class="text-muted">Собівартість ${this.fmt(x.cost * c.lvl)} · попит ≈${Math.round(120 * productDemandScale(g, x))} од./день${x.rd ? ' · R&D ' + x.rd : ''}</div>
+          <button class="btn btn-sm btn-primary" style="margin-top:8px" data-set-product="${x.id}" ${on || lock ? 'disabled' : ''}>${on ? 'Виробляється' : lock ? 'Потрібен R&D ' + x.rd : 'Виробляти'}</button></div>`;
+      }).join('') + '</div>';
+    }).join('');
+    return `
+      <div class="section-header"><h2>Товари · ${c.flag} ${c.name}</h2></div>
+      <div class="card"><div class="card-title">Зараз виробляється</div><div class="card-metric">${cur.icon} ${cur.name}</div>
+        <div class="text-muted">Ціна ${this.fmt(g.price)} · потреба країни в категорії ×${c.need[cur.cat]}. Ціну можна змінити на «Головній».</div></div>
+      ${blocks}
+      <p class="text-muted">Одночасно виробляється один товар. При зміні товару залишки викуповуються за 80% собівартості. Дорогі товари відкриваються рівнями R&D («Розвиток»).</p>`;
   },
 
   // 12. СТАТИСТИКА
@@ -1831,6 +2166,8 @@ const Router = {
 
   routes: [
     { id: 'home', label: 'Головна', render: () => Views.home() },
+    { id: 'world', label: '🌍 Світ', render: () => Views.world() },
+    { id: 'goods', label: 'Товари', render: () => Views.goods() },
     { id: 'businesses', label: 'Бізнеси', render: () => Views.businesses() },
     { id: 'staff', label: 'Працівники', render: () => Views.staff() },
     { id: 'equipment', label: 'Обладнання', render: () => Views.equipment() },
@@ -1971,6 +2308,16 @@ const Router = {
     const bRd = document.getElementById('btn-rd'); if (bRd) bRd.onclick = () => afterAct(buyRD());
     const bRe = document.getElementById('btn-buy-realty'); if (bRe) bRe.onclick = () => afterAct(buyRealty());
     const bHo = document.getElementById('btn-holding'); if (bHo) bHo.onclick = () => afterAct(registerHolding());
+
+    // Біржа та міжнародна торгівля
+    const qv = id => Number((document.getElementById(id) || {}).value);
+    document.querySelectorAll('[data-buy-stock]').forEach(b => { b.onclick = () => afterAct(buyStock(b.dataset.buyStock, qv('inp-stock-qty'))); });
+    document.querySelectorAll('[data-sell-stock]').forEach(b => { b.onclick = () => afterAct(sellStock(b.dataset.sellStock, qv('inp-stock-qty'))); });
+    const bEx = document.getElementById('btn-export'); if (bEx) bEx.onclick = () => afterAct(exportGoods(qv('inp-export-qty')));
+
+    document.querySelectorAll('[data-goto-country]').forEach(b => { b.onclick = () => afterAct(switchCountry(b.dataset.gotoCountry)); });
+    document.querySelectorAll('[data-expand-country]').forEach(b => { b.onclick = () => afterAct(expandCountry(b.dataset.expandCountry)); });
+    document.querySelectorAll('[data-set-product]').forEach(b => { b.onclick = () => afterAct(setProduct(b.dataset.setProduct)); });
 
     // Підприємства: відкриття, модернізація, продаж
     const bizAct = (attr, fn, okType) => document.querySelectorAll('[' + attr + ']').forEach(btn => {
